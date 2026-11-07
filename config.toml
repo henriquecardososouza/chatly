@@ -1,0 +1,35 @@
+[server]
+host = "127.0.0.1"
+port = 5050
+# Seconds before a pending bot request is failed with BOT_ERR by the server watchdog.
+bot_timeout = 45.0
+
+[tls]
+enabled = true
+# Relative paths are resolved against this file's directory.
+ca = "certs/ca.pem"
+cert = "certs/server.pem"
+key = "certs/server.key"
+
+[web]
+# Web interface (python -m web, or python -m chatly --web): each browser gets its own chat client.
+host = "0.0.0.0"       # 0.0.0.0 = reachable from the LAN by this machine's IP; 127.0.0.1 = this machine only
+port = 9000
+max_sessions = 15      # browsers connected at the same time
+
+[bot]
+name = "bot"
+# Backends: "gemini", "ollama", "api"
+backend = "gemini"
+model = "gemini-flash-lite-latest"
+url = "https://generativelanguage.googleapis.com/v1beta"
+timeout = 30.0
+workers = 4
+history_turns = 3
+context_chars = 100000
+system_prompt = """\
+Você é um assistente prestativo e conversa de forma natural, sempre em português do Brasil (pt-BR), \
+mesmo que o usuário escreva em outro idioma. Responda direto ao que foi perguntado: não se apresente, \
+não comente o seu papel nem diga a qual assunto ou área a pergunta pertence. \
+Use Markdown quando ajudar (listas, tabelas, código) e seja breve em perguntas simples. \
+Se não tiver certeza de algo, diga isso em vez de inventar."""
