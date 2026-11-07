@@ -1,0 +1,10 @@
+PySide6==6.12.0
+httpx==0.28.1
+fpdf2==2.9.0
+markdown-it-py==4.2.0
+starlette==1.10.0
+uvicorn==0.54.0
+websockets==17.4
+# Só para os testes que abrem a página web em um navegador (são pulados se não houver Edge/Chrome/Chromium):
+playwright==1.64.1
+pytest==9.2.0
