@@ -7,7 +7,9 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.toml"
+from common.paths import app_dir
+
+DEFAULT_CONFIG_PATH = app_dir() / "config.toml"
 
 
 @dataclass
@@ -55,11 +57,20 @@ class WebConfig:
 
 
 @dataclass
+class StorageConfig:
+    # SQLite file where the message queue manager keeps this server session's messages. It is deleted and created
+    # again every time the server starts. A relative path is resolved against the config file's folder.
+    path: str = "data/chatly.db"
+
+
+@dataclass
 class Config:
     server: ServerConfig = field(default_factory=ServerConfig)
     tls: TlsConfig = field(default_factory=TlsConfig)
     bot: BotConfig = field(default_factory=BotConfig)
     web: WebConfig = field(default_factory=WebConfig)
+    storage: StorageConfig = field(default_factory=StorageConfig)
+    source: str = ""  # the config file this was loaded from, so child processes can be told to use the same one
 
 
 def _build(cls: type, raw: dict[str, Any]) -> Any:
@@ -72,18 +83,27 @@ def _build(cls: type, raw: dict[str, Any]) -> Any:
 
 def load_config(path: Path | str | None = None) -> Config:
     path = Path(path) if path else DEFAULT_CONFIG_PATH
-    with open(path, "rb") as fh:
-        raw = tomllib.load(fh)
+    try:
+        with open(path, "rb") as fh:
+            raw = tomllib.load(fh)
+    except FileNotFoundError:
+        if path != DEFAULT_CONFIG_PATH:
+            raise
+        raw = {}  # a compiled build can run on the built-in defaults when no config.toml was put beside it
     cfg = Config(
         server=_build(ServerConfig, raw.get("server", {})),
         tls=_build(TlsConfig, raw.get("tls", {})),
         bot=_build(BotConfig, raw.get("bot", {})),
         web=_build(WebConfig, raw.get("web", {})),
+        storage=_build(StorageConfig, raw.get("storage", {})),
+        source=str(path.resolve()) if path.exists() else "",
     )
     base = path.resolve().parent
     for name in ("ca", "cert", "key"):
         value = Path(getattr(cfg.tls, name))
         setattr(cfg.tls, name, str(value if value.is_absolute() else base / value))
+    database = Path(cfg.storage.path)
+    cfg.storage.path = str(database if database.is_absolute() else base / database)
     return cfg
 
 

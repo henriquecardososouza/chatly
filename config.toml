@@ -17,6 +17,11 @@ host = "0.0.0.0"       # 0.0.0.0 = reachable from the LAN by this machine's IP; 
 port = 9000
 max_sessions = 15      # browsers connected at the same time
 
+[storage]
+# SQLite file of the server's message queue manager. Every time the server starts, the old file is deleted and a new
+# one is created for that session. A relative path is resolved against this file's folder.
+path = "data/chatly.db"
+
 [bot]
 name = "bot"
 # Backends: "gemini", "ollama", "api"
