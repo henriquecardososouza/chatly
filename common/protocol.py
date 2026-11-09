@@ -11,6 +11,8 @@ VERSION = 1
 MAX_FRAME = 64 * 1024
 HEADER = struct.Struct(">I")
 SERVER = "server"
+# What the server says to someone it kicked, and to anyone who then tries that name: clients stop retrying on it.
+BANNED = "Usuário banido do servidor"
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 ROLES = ("human", "bot")
@@ -232,8 +234,23 @@ def decode(body: bytes) -> Message:
     )
 
 
-def hello_content(name: str, role: str) -> str:
-    return json.dumps({"name": name, "role": role})
+def hello_content(name: str, role: str, since: float | None = None) -> str:
+    """HELLO body. `since` is only sent by a client that is *reconnecting* and already has the chat up to that
+    timestamp: the server then sends just what came after it. Without it, a name the server already knows is
+    treated as a new window and gets everything it received before."""
+    data: dict = {"name": name, "role": role}
+    if since is not None:
+        data["since"] = since
+    return json.dumps(data)
+
+
+def parse_hello_since(content: str) -> float | None:
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    since = data.get("since") if isinstance(data, dict) else None
+    return float(since) if isinstance(since, (int, float)) and not isinstance(since, bool) else None
 
 
 def parse_hello(content: str) -> tuple[str, str]:
