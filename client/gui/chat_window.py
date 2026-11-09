@@ -9,7 +9,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -20,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from client.connection import ChatConnection
+from client.gui.chat_input import ChatInput
 from client.gui.widgets import (
     BOT,
     ERROR,
@@ -34,7 +34,9 @@ from client.gui.widgets import (
     MessageModel,
 )
 from common import protocol
+from common.commands import is_history_command
 from common.files import FileAssembler, FileTransferError, format_size, safe_filename
+from common.paths import app_dir
 from common.protocol import MAX_FILE_BYTES, MAX_FILES_PER_MESSAGE, SERVER, Message, MsgType
 from gui_common.selectable import install_copy, selectable
 from gui_common.theme import COLORS, icon
@@ -48,7 +50,8 @@ STATE_LABELS = {
 
 
 def default_download_dir() -> Path:
-    return Path.home() / "Downloads" / "Chatly"
+    """Where received files are saved: an `assets` folder in the app's own folder (next to the .exe when compiled)."""
+    return app_dir() / "assets"
 
 
 def unique_path(directory: Path, name: str) -> Path:
@@ -164,7 +167,7 @@ class ChatWindow(QMainWindow):
             f"Comece a mensagem com @{bot_name} para o bot analisá-los. Você também pode arrastá-los para cá."
         )
         self.attach_button.clicked.connect(self._pick_files)
-        self.input = QLineEdit()
+        self.input = ChatInput(bot_name, private=lambda: self._dm_target is not None)
         self.input.setPlaceholderText(f"Mensagem para todos — ou pergunte ao bot com “@{bot_name} …”")
         self.input.returnPressed.connect(self._send)
         self.input.textChanged.connect(lambda _: self._refresh_attachment_hint())
@@ -260,14 +263,14 @@ class ChatWindow(QMainWindow):
             self._update_users(protocol.parse_users(msg.content))
         elif msg.type is MsgType.MSG:
             kind = SYSTEM if msg.sender == SERVER else OWN if msg.sender == me else OTHER
-            self._add(
+            self._place(
                 ChatMessage(
                     kind, msg.content, msg.sender, msg.ts, id=msg.id, quote=quote_of(msg), files=self._chips(msg)
                 )
             )
         elif msg.type is MsgType.DM:
             outgoing = msg.sender == me
-            self._add(
+            self._place(
                 ChatMessage(
                     OWN if outgoing else OTHER, msg.content, msg.sender, msg.ts,
                     private_to=msg.to, id=msg.id, quote=quote_of(msg), files=self._chips(msg),
@@ -277,8 +280,9 @@ class ChatWindow(QMainWindow):
             self._questions[msg.req_id] = msg.content or "(anexos)"
             chips = self._chips(msg)
             text = f"@{self.bot_name} {msg.content}".rstrip()
-            self._add(ChatMessage(OWN, text, me, msg.ts, quote=quote_of(msg), files=chips))
-            self._add(ChatMessage(THINKING, "", self.bot_name, req_id=msg.req_id, question=self._questions[msg.req_id]))
+            row = self._place(ChatMessage(OWN, text, me, msg.ts, quote=quote_of(msg), files=chips))
+            # right under the question, which for a replayed conversation is not at the end
+            self._place_at(row + 1, ChatMessage(THINKING, "", self.bot_name, req_id=msg.req_id, question=self._questions[msg.req_id]))
             self.thinking_timer.start()
         elif msg.type is MsgType.FILE:
             self._receive_file(msg)
@@ -458,6 +462,11 @@ class ChatWindow(QMainWindow):
         replying_to_bot = reply is not None and reply.kind == BOT
         if not text and not self._attachments:
             return
+        if text and not self._attachments and is_history_command(text):
+            # A command is always a public message that the server carries out, even in a private conversation.
+            if self.conn.send_text(text):
+                self.input.clear()
+            return
         prefix = f"@{self.bot_name} "
         if self._attachments and text == f"@{self.bot_name}":
             text = prefix  # "@bot" alone, with files: keep the trailing space the server looks for
@@ -495,6 +504,7 @@ class ChatWindow(QMainWindow):
 
     def _set_target(self, name: str | None) -> None:
         self._dm_target = name
+        self.input.update()  # @bot is only marked outside private conversations
         self.target_bar.setVisible(name is not None)
         if name:
             self.target_label.setText(f"Mensagem privada para {name}")
@@ -514,6 +524,7 @@ class ChatWindow(QMainWindow):
 
     def _update_users(self, users: list[tuple[str, str]]) -> None:
         self.online_label.setText(f"Online · {len(users)}")
+        self.input.set_users(users, self.conn.name)  # for the menu that opens when typing @
         self.users.clear()
         for name, role in users:
             label = f"{name} (você)" if name == self.conn.name else name
@@ -527,6 +538,20 @@ class ChatWindow(QMainWindow):
     def _add(self, message: ChatMessage) -> None:
         stick = message.kind == OWN or self.view.at_bottom()
         self.model.append(message)
+        if stick:
+            QTimer.singleShot(0, self.view.scrollToBottom)
+
+    def _place(self, message: ChatMessage) -> int:
+        """Add a message the server stamped: at the end if it is new, among the older ones if it is replayed history."""
+        stick = message.kind == OWN or self.view.at_bottom()
+        row = self.model.place(message)
+        if stick:
+            QTimer.singleShot(0, self.view.scrollToBottom)
+        return row
+
+    def _place_at(self, row: int, message: ChatMessage) -> None:
+        stick = self.view.at_bottom()
+        self.model.insert(row, message)
         if stick:
             QTimer.singleShot(0, self.view.scrollToBottom)
 

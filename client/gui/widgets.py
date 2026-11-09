@@ -55,6 +55,7 @@ class ChatMessage:
     id: str | None = None  # server message id, needed to reply to it
     quote: tuple[str, str] | None = None  # (sender, text) of the message this one replies to
     files: list[FileChip] = field(default_factory=list)
+    placed: bool = False  # `ts` is the server's clock: the model keeps such messages in time order
 
     def __post_init__(self) -> None:
         if not self.ts:
@@ -89,10 +90,37 @@ class MessageModel(QAbstractListModel):
         return None
 
     def append(self, msg: ChatMessage) -> None:
-        row = len(self._items)
+        self.insert(len(self._items), msg)
+
+    def insert(self, row: int, msg: ChatMessage) -> int:
         self.beginInsertRows(QModelIndex(), row, row)
-        self._items.append(msg)
+        self._items.insert(row, msg)
         self.endInsertRows()
+        return row
+
+    def place(self, msg: ChatMessage) -> int:
+        """Add a message stamped by the server, where its time says it belongs; returns its row.
+
+        What arrives live is the newest and goes last, as before. What the server replays (the history someone sent
+        us, or what we received before) is older and lands among the older messages, as if we had been there. Local
+        lines (errors, "Reconectado") carry our own clock and never take part in the ordering.
+        """
+        msg.placed = True
+        newest = None
+        for row in range(len(self._items) - 1, -1, -1):
+            if self._items[row].placed:
+                newest = row
+                break
+        if newest is None or self._items[newest].ts <= msg.ts:
+            return self.insert(len(self._items), msg)
+        target = None
+        for row in range(newest, -1, -1):
+            item = self._items[row]
+            if item.placed:
+                if item.ts <= msg.ts:
+                    return self.insert(row + 1, msg)
+                target = row  # the oldest placed message so far is still newer than this one
+        return self.insert(target, msg)
 
     def find(self, message_id: str) -> ChatMessage | None:
         return next((m for m in self._items if m.id == message_id), None)
