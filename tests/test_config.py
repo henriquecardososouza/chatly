@@ -65,3 +65,27 @@ def test_unknown_options_are_rejected(tmp_path):
     config.write_text("[server]\nprot = 1\n", encoding="utf-8")
     with pytest.raises(ValueError, match="prot"):
         load_config(config)
+
+
+def test_the_storage_path_is_resolved_against_the_config_folder(tmp_path):
+    (tmp_path / "c.toml").write_text('[storage]\npath = "dados/fila.db"\n', encoding="utf-8")
+    cfg = load_config(tmp_path / "c.toml")
+    assert cfg.storage.path == str(tmp_path / "dados" / "fila.db")
+    assert cfg.source == str((tmp_path / "c.toml").resolve())
+
+
+def test_an_absolute_storage_path_is_kept(tmp_path):
+    target = tmp_path / "abs" / "fila.db"
+    (tmp_path / "c.toml").write_text(f"[storage]\npath = '{target.as_posix()}'\n", encoding="utf-8")
+    assert Path(load_config(tmp_path / "c.toml").storage.path) == target
+
+
+def test_the_shipped_config_stores_the_session_database_in_data():
+    cfg = load_config()
+    assert Path(cfg.storage.path).name == "chatly.db" and Path(cfg.storage.path).parent.name == "data"
+
+
+def test_an_unknown_storage_option_is_refused(tmp_path):
+    (tmp_path / "c.toml").write_text("[storage]\nsurpresa = 1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="surpresa"):
+        load_config(tmp_path / "c.toml")
