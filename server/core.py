@@ -7,12 +7,15 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 from common import protocol
+from common.commands import HistoryRequest, parse_history_command
 from common.files import describe, display_text
 from common.netio import Channel
-from common.protocol import SERVER, Message, MsgType, ProtocolError
+from common.protocol import BANNED, SERVER, Message, MsgType, ProtocolError
 from server.log import LoggedMessage, MessageLog, snippet
+from server.queue_manager import QueueManager
 
 HANDSHAKE_TIMEOUT = 10.0
 ROLE_LABELS = {"human": "humano", "bot": "bot"}
@@ -27,6 +30,10 @@ ALL_KEY = "all"
 
 def new_id() -> str:
     return uuid.uuid4().hex[:10]
+
+
+def _count(n: int) -> str:
+    return f"{n} mensagem" if n == 1 else f"{n} mensagens"
 
 
 @dataclass(frozen=True)
@@ -70,8 +77,43 @@ class ClientSession:
         self.uploads: dict[str, dict] = {}  # file id -> {"meta", "next"} while chunks arrive
         self.uploaded: dict[str, str] = {}  # fully relayed file id -> where it went, until a message claims it
         self.dropped_uploads: dict[str, None] = {}  # rejected ids whose remaining chunks are ignored
+        # While old messages are being replayed to this client, live ones wait here so they cannot get in between.
+        self._gate = threading.Lock()
+        self._holds = 0
+        self._flushing = False
+        self._held: list[Message] = []
 
     def send(self, msg: Message) -> bool:
+        """Send without raising; held back while a replay is in progress (see `hold`)."""
+        with self._gate:
+            if self._holds or self._flushing:
+                self._held.append(msg)
+                return True
+        return self.send_now(msg)
+
+    def hold(self) -> None:
+        with self._gate:
+            self._holds += 1
+
+    def release(self, already_sent: set[str] | frozenset[str] = frozenset()) -> None:
+        """Undo one `hold` and deliver what was held, in order, minus messages (by id) the replay already sent."""
+        with self._gate:
+            self._holds -= 1
+            if already_sent:
+                self._held = [m for m in self._held if not (m.id and m.id in already_sent)]
+            if self._holds or self._flushing:
+                return
+            self._flushing = True
+        while True:
+            with self._gate:
+                if self._holds or not self._held:  # another replay started, or nothing is left
+                    self._flushing = False
+                    return
+                batch, self._held = self._held, []
+            for msg in batch:
+                self.send_now(msg)
+
+    def send_now(self, msg: Message) -> bool:
         """Send without raising; a dead peer is closed so its reader thread cleans up."""
         try:
             self.channel.send(msg)
@@ -103,6 +145,8 @@ class ChatServer:
         observer: ServerObserver | None = None,
         bot_name: str = "bot",
         bot_timeout: float = 45.0,
+        db_path: str | Path | None = None,
+        queue: QueueManager | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -120,6 +164,14 @@ class ChatServer:
         self._bot: ClientSession | None = None
         self._routed_count = 0
         self._log = MessageLog()
+        # Keeps this session's messages in a database (None = in memory) and lives as long as the server does.
+        # A program that can stop and start its server again (the window) hands one manager to every server it makes:
+        # then the history, the members and the bans survive the restart, and the database is only replaced when the
+        # program itself starts.
+        self._owns_queue = queue is None
+        self._queue = queue or QueueManager(db_path)
+        self._queue.on_event = self._event
+        self._history_lock = threading.Lock()
 
         self._stop = threading.Event()
         self._listener: socket.socket | None = None
@@ -127,11 +179,26 @@ class ChatServer:
 
     # ---- lifecycle -------------------------------------------------------------------------
 
+    @property
+    def queue(self) -> QueueManager:
+        return self._queue
+
     def start(self) -> None:
+        kept = self._queue.running
+        self._queue.start()  # no-op when the program's manager is already running; otherwise a new session begins
+        if kept:
+            self._event("info", f"Gerenciador de fila mantido: {self._queue.count()} mensagens desta sessão")
+        self._seed_log()
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((self.host, self.port))
-        listener.listen()
+        try:
+            listener.bind((self.host, self.port))
+            listener.listen()
+        except OSError:
+            listener.close()
+            if self._owns_queue:
+                self._queue.stop()
+            raise
         # Closing a listening socket does not reliably wake accept() on Windows, so poll the stop flag.
         listener.settimeout(0.5)
         self.port = listener.getsockname()[1]
@@ -156,23 +223,34 @@ class ChatServer:
         for thread in self._threads:
             thread.join(timeout=2)
         self._threads.clear()
+        if self._owns_queue:
+            self._queue.stop()
         self._event("info", "Servidor encerrado")
 
     def attach(self, channel: Channel) -> threading.Thread:
         """Serve an already-established channel in its own thread (used by tests with fake channels)."""
+        self._queue.start()  # no-op when the server was started normally
         thread = threading.Thread(target=self._run_session, args=(channel,), daemon=True, name="session")
         thread.start()
         return thread
 
     def kick(self, name: str) -> bool:
+        """Disconnect someone and ban the name: the client goes back to its login, which now refuses that name."""
         with self._lock:
             session = self._registry.get(name)
         if session is None:
             return False
-        self._event("warn", f"Expulsando {name}")
-        self._error(session, "Você foi desconectado pelo servidor")
+        self._event("warn", f"Expulsando {name}: o nome fica banido até o programa ser iniciado de novo")
+        self._queue.ban(session.name)
+        self._error(session, BANNED)
         session.channel.close()
         return True
+
+    def _seed_log(self) -> None:
+        """Take the public chat of this session back as the log used for replies and for the bot (after a restart)."""
+        for msg in self._queue.recent_public(5000):
+            if msg.id:
+                self._log.add(LoggedMessage(msg.id, msg.sender, display_text(msg.content, msg.files), msg.ts))
 
     def participants(self) -> list[ParticipantInfo]:
         with self._lock:
@@ -253,8 +331,14 @@ class ChatServer:
             self._event("warn", f"Recusado {name} ({channel.peer}): {problem}")
             self._error(session, problem)
             return False
-        session.send(protocol.make(MsgType.WELCOME, SERVER, f"Bem-vindo(a), {name}!", to=name))
+        session.send_now(protocol.make(MsgType.WELCOME, SERVER, f"Bem-vindo(a), {name}!", to=name))
         self._event("info", f"{name} identificou-se como {ROLE_LABELS[role]} ({channel.peer})")
+        if role == "human":
+            replayed: set[str] = set()
+            try:
+                replayed = self._welcome_back(session, protocol.parse_hello_since(hello.content))
+            finally:
+                session.release(replayed)  # live messages held during the replay follow it
         self._publish_participants()
         self._broadcast_users()
         self._system_message(f"{name} entrou no chat")
@@ -267,7 +351,89 @@ class ChatServer:
         for entry in self._log.public_tail(REPLAY_LIMIT):
             session.send(Message(MsgType.MSG, entry.sender, entry.content, ts=entry.ts, id=entry.id))
 
+    # ---- history: a returning member and /enviar-historico -----------------------------------
+
+    @staticmethod
+    def _notice(text: str) -> Message:
+        """A system line for one person only: it is not broadcast and not stored."""
+        return protocol.make(MsgType.MSG, SERVER, text)
+
+    def _welcome_back(self, session: ClientSession, since: float | None) -> set[str]:
+        """Recognise a name the server has seen in this session and give back what that person received.
+
+        A new window (no `since`) gets everything it was entitled to: the public chat from the moment the person
+        first joined (all of it, if they were sent the earlier history), plus their private messages and their
+        conversations with the bot. A reconnecting client (`since`) already has the older ones. Returns the ids
+        of the messages sent, so the same messages arriving live meanwhile are not delivered twice.
+        """
+        member, known = self._queue.member_joined(session.name)
+        if not known:
+            return set()
+        start = 1 if member.history_sent else member.first_seq
+        messages = self._queue.replay_for(session.name, start, self._queue.last_seq(), since)
+        if not messages:
+            return set()
+        count = _count(len(messages))
+        if since is None:
+            self._event("info", f"{session.name} voltou ao chat: {count} recuperadas")
+            notice = f"Bem-vindo(a) de volta, {session.name}! Conversa recuperada ({count})."
+        else:
+            self._event("info", f"{session.name} reconectou: {count} recebidas durante a queda")
+            notice = f"Conexão restabelecida: mensagens perdidas recuperadas ({count})."
+        return self._replay(session, messages, notice)
+
+    def _replay(self, session: ClientSession, messages: list[Message], notice: str | None = None) -> set[str]:
+        """Resend stored messages as they were (same author, time and id); clients put them in place by time."""
+        sent: set[str] = set()
+        for msg in messages:
+            if not session.send_now(msg):
+                return sent
+            if msg.id:
+                sent.add(msg.id)
+        if notice:
+            session.send_now(self._notice(notice))
+        return sent
+
+    def _history_command(self, session: ClientSession, request: HistoryRequest) -> None:
+        """`/enviar-historico @nome`: send that person every public message from before they joined."""
+        if request.problem:
+            self._error(session, request.problem)
+            return
+        with self._lock:
+            target = next((s for n, s in self._registry.items() if n.casefold() == request.target.casefold()), None)
+        if target is None:
+            self._error(session, f"O usuário '{request.target}' não está online")
+            return
+        if target.role != "human":
+            self._error(session, f"@{target.name} é o bot e já recebe a conversa pública; não precisa do histórico")
+            return
+        member = self._queue.member(target.name)
+        with self._history_lock:
+            if member is None or member.history_sent:
+                self._error(session, f"@{target.name} já recebeu o histórico do chat")
+                return
+            messages = self._queue.public_before(member.first_seq)
+            if not messages:
+                session.send(self._notice(f"Não há mensagens anteriores à entrada de @{target.name}."))
+                return
+            self._queue.mark_history_sent(target.name)
+        self._event("info", f"{session.name} enviou o histórico do chat a {target.name} ({_count(len(messages))})")
+        target.hold()  # the live badge below must not reach the receiver before the history does
+        # Like a system line in WhatsApp: everybody sees who sent the history to whom, at the moment it happened.
+        self._system_message(f"{session.name} enviou o histórico da conversa para {target.name}")
+        # Own thread: a slow receiver must not hold up the sender's reading loop.
+        threading.Thread(target=self._deliver_history, args=(target, messages), daemon=True, name="history").start()
+
+    def _deliver_history(self, target: ClientSession, messages: list[Message]) -> None:
+        sent: set[str] = set()
+        try:
+            sent = self._replay(target, messages)
+        finally:
+            target.release(sent)
+
     def _register(self, session: ClientSession, name: str, role: str) -> str | None:
+        if self._queue.is_banned(name):
+            return BANNED
         with self._lock:
             if any(existing.casefold() == name.casefold() for existing in self._registry):
                 return f"O nome '{name}' já está em uso"
@@ -280,6 +446,8 @@ class ChatServer:
             elif name.casefold() == self._bot_name.casefold():
                 return f"O nome '{name}' é reservado ao bot"
             session.name, session.role = name, role
+            if role == "human":
+                session.hold()  # until the welcome (and any replay) has been sent
             self._registry[name] = session
         return None
 
@@ -355,6 +523,11 @@ class ChatServer:
     def _on_public(self, session: ClientSession, msg: Message) -> None:
         text = msg.content
         human = session.role == "human"
+        if human and not msg.files:
+            request = parse_history_command(text)
+            if request is not None:  # a command is not a message: it is carried out, not broadcast
+                self._history_command(session, request)
+                return
         if not text.strip() and not (msg.files and human):
             return
         self._count_sent(session)
@@ -369,8 +542,8 @@ class ChatServer:
                 return
         reply_to, quote = self._resolve_reply(session, msg.reply_to, lambda e: e.audience is None)
         out = replace(
-            msg, sender=session.name, to=None, req_id=None, id=new_id(), reply_to=reply_to, quote=quote,
-            files=shared or None, file=None,
+            msg, sender=session.name, to=None, req_id=None, id=new_id(), ts=time.time(), reply_to=reply_to,
+            quote=quote, files=shared or None, file=None,
         )
         self._broadcast(out)
 
@@ -395,10 +568,11 @@ class ChatServer:
         pair = frozenset({session.name, recipient.name})
         reply_to, quote = self._resolve_reply(session, msg.reply_to, lambda e: e.audience in (None, pair))
         out = replace(
-            msg, sender=session.name, req_id=None, id=new_id(), reply_to=reply_to, quote=quote,
+            msg, sender=session.name, req_id=None, id=new_id(), ts=time.time(), reply_to=reply_to, quote=quote,
             files=shared or None, file=None,
         )
         self._log.add(LoggedMessage(out.id, out.sender, display_text(out.content, out.files), out.ts, pair))
+        self._queue.put(out, pair)
         self._record(out)
         recipient.send(out)
         if recipient is not session:
@@ -429,6 +603,7 @@ class ChatServer:
             MsgType.BOT_REQ, session.name, question, to=self._bot_name, req_id=req_id,
             reply_to=reply_to, quote=quote, files=files or None,
         )
+        self._queue.put(request, {session.name})
         self._record(request)
         self._event("info", f"Requisição {req_id} ao bot, feita por {session.name}")
         # Echo to the requester so its UI learns the req_id and can show "thinking".
@@ -452,11 +627,12 @@ class ChatServer:
             return
         files = [f for f in (msg.files or []) if f["id"] in pending.files_done]
         out = replace(
-            msg, sender=session.name, to=pending.requester, id=new_id(), reply_to=None, quote=None,
+            msg, sender=session.name, to=pending.requester, id=new_id(), ts=time.time(), reply_to=None, quote=None,
             files=files or None, file=None,
         )
         if msg.type is MsgType.BOT_RESP:
             self._log.add(LoggedMessage(out.id, out.sender, out.content, out.ts, frozenset({pending.requester})))
+        self._queue.put(out, {pending.requester})
         self._record(out)
         self._event("info", f"Resposta do bot {msg.req_id} → {pending.requester} ({msg.type.value})")
         requester.send(out)
@@ -549,6 +725,7 @@ class ChatServer:
         err = protocol.make(
             MsgType.BOT_ERR, SERVER, reason, to=pending.requester, req_id=req_id
         )
+        self._queue.put(err, {pending.requester})
         self._record(err)
         self._event("warn", f"Requisição {req_id} de {pending.requester} falhou: {reason}")
         if requester is not None:
@@ -572,6 +749,7 @@ class ChatServer:
     def _broadcast(self, msg: Message) -> None:
         if msg.type is MsgType.MSG and msg.id:
             self._log.add(LoggedMessage(msg.id, msg.sender, display_text(msg.content, msg.files), msg.ts))
+            self._queue.put(msg)
         self._record(msg)
         with self._lock:
             targets = list(self._registry.values())
