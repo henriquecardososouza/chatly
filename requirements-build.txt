@@ -1,0 +1,2 @@
+# Only for compiling (python scripts/build.py): installs on top of requirements.txt.
+pyinstaller==6.22.3
