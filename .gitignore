@@ -221,3 +221,6 @@ __marimo__/
 
 AGENTS.md
 PROJECT_SPEC.md
+# Server session database (recreated at every start) and files received by the client
+data/
+assets/
