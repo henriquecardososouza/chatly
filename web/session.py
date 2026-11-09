@@ -20,6 +20,7 @@ from ssl import SSLContext
 
 from client.netclient import NetClient, UploadFile
 from common import protocol
+from common.commands import is_history_command
 from common.files import FileAssembler, FileTransferError, guess_mime, safe_filename
 from common.protocol import MAX_FILE_BYTES, MAX_FILES_PER_MESSAGE, SERVER, Message, MsgType, ProtocolError
 
@@ -175,18 +176,21 @@ class WebSession:
                 self._send_event({"t": "users", "users": users, "me": me})
             elif msg.type is MsgType.MSG:
                 kind = "system" if msg.sender == SERVER else "own" if msg.sender == me else "other"
-                self._add(kind, msg.content, msg.sender, msg.ts, id=msg.id, quote=quote_of(msg), files=self._chips(msg))
+                self._add(
+                    kind, msg.content, msg.sender, msg.ts, id=msg.id, quote=quote_of(msg), files=self._chips(msg),
+                    placed=True,
+                )
             elif msg.type is MsgType.DM:
                 kind = "own" if msg.sender == me else "other"
                 self._add(
                     kind, msg.content, msg.sender, msg.ts, private_to=msg.to, id=msg.id, quote=quote_of(msg),
-                    files=self._chips(msg),
+                    files=self._chips(msg), placed=True,
                 )
             elif msg.type is MsgType.BOT_REQ:
                 question = msg.content or "(anexos)"
                 self._questions[msg.req_id] = question
                 text = f"@{self.bot_name} {msg.content}".rstrip()
-                self._add("own", text, me, msg.ts, quote=quote_of(msg), files=self._chips(msg))
+                self._add("own", text, me, msg.ts, quote=quote_of(msg), files=self._chips(msg), placed=True)
                 self._add("thinking", "", self.bot_name, msg.ts, req_id=msg.req_id, question=question)
             elif msg.type is MsgType.FILE:
                 self._receive_file(msg)
@@ -212,6 +216,7 @@ class WebSession:
         req_id: str | None = None,
         id: str | None = None,
         files: list | None = None,
+        placed: bool = False,
     ) -> dict:
         reply = None
         if kind in ("own", "other", "bot") and id is not None:
@@ -234,6 +239,8 @@ class WebSession:
             "req_id": req_id,
             "files": files or [],
             "reply": reply,
+            # `ts` is the server's clock: the page keeps such messages in time order (replayed history goes up)
+            "placed": placed,
         }
 
     def _add(self, kind: str, text: str, sender: str = "", ts: float | None = None, **fields: object) -> None:
@@ -348,6 +355,10 @@ class WebSession:
                 self._add("error", "Um dos anexos não está mais disponível; anexe-o novamente.")
                 return
             if not text and not upload_ids:
+                return
+            if text and not upload_ids and is_history_command(text):
+                # A command is always a public message that the server carries out, even in a private conversation.
+                self._net.send_text(text)
                 return
             files = [self._uploads.pop(u) for u in upload_ids]
             replying_to_bot = reply_to in self._bot_message_ids
