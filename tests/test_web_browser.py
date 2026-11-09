@@ -418,3 +418,110 @@ def test_the_server_sees_a_browser_user_like_any_other_participant(site):
     peer.say("oi alice")
     page.wait_for_selector("text=oi alice")
     assert [p.role for p in site.stack.chat.participants() if p.name == "alice"] == ["human"]
+
+
+MARKS = "els => els.map(e => [e.className, e.textContent])"
+
+
+def test_the_command_and_the_name_get_badges_that_match_the_shared_rules(site):
+    from common.commands import highlight_spans
+
+    page = site.open("alice")
+    field = ".composer input[type=text]"
+    for text in (
+        "/enviar-historico @bob", "/enviar-historico", "/enviar-historico bob", "/enviar-historico @",
+        "/enviar-historico @bob @rui", "  /enviar-historico   @bob  ", "/enviar-historicos @bob",
+        "@bot oi", "@boty", "oi @bot", "veja /enviar-historico", "",
+    ):
+        page.fill(field, text)
+        expected = [[kind, text[a:b]] for a, b, kind in highlight_spans(text, "bot")]
+        wait_for(lambda: page.eval_on_selector_all(".mirror mark", MARKS) == expected)
+
+    page.fill(field, "/enviar-historico @bob")
+    command, mention = page.locator(".mirror mark.command"), page.locator(".mirror mark.mention")
+    assert command.bounding_box()["x"] + command.bounding_box()["width"] <= mention.bounding_box()["x"] + 6
+    blue = page.evaluate("getComputedStyle(document.querySelector('.mirror mark.command')).backgroundColor")
+    yellow = page.evaluate("getComputedStyle(document.querySelector('.mirror mark.mention')).backgroundColor")
+    assert blue.startswith("rgba(91, 124, 250") and yellow.startswith("rgba(250, 204, 21")
+
+
+def test_no_bot_badge_in_a_private_conversation_but_the_command_keeps_its_badges(site):
+    alice, _ = site.open("alice"), site.open("bob")
+    alice.wait_for_selector("text=bob entrou no chat")
+    alice.dblclick(".side li:has-text('bob')")
+    alice.wait_for_selector(".bar.target:not([hidden])")
+    alice.fill(".composer input[type=text]", "/enviar-historico @bob")
+    wait_for(lambda: alice.locator(".mirror mark").count() == 2)
+
+
+def test_the_history_command_delivers_the_earlier_chat_and_is_not_shown_as_a_message(site):
+    alice = site.open("alice")
+    site.say(alice, "mensagem antiga")
+    alice.wait_for_selector(".msg.own:has-text('mensagem antiga')")
+    bob = site.open("bob")
+    site.say(alice, "/enviar-historico @bob ")  # the space closes the menu, so Enter sends
+    bob.wait_for_selector(".msg.system:has-text('alice enviou o histórico da conversa para bob')")
+    assert bob.locator(".msg.other:has-text('mensagem antiga')").count() == 1
+    alice.wait_for_selector(".msg.system:has-text('alice enviou o histórico da conversa para bob')")
+    assert alice.locator(".msg:has-text('/enviar-historico')").count() == 0  # a command is carried out, not said
+    assert bob.locator(".msg:has-text('/enviar-historico')").count() == 0
+    assert alice.input_value(".composer input[type=text]") == ""
+
+
+def test_a_reloaded_page_gets_back_the_messages_it_had(site):
+    a, b = site.open("alice"), site.open("bob")
+    a.wait_for_selector("text=bob entrou no chat")
+    site.say(b, "oi alice")
+    a.wait_for_selector(".msg.other:has-text('oi alice')")
+    site.say(a, "oi bob")
+    b.wait_for_selector(".msg.other:has-text('oi bob')")
+    b.dblclick(".side li:has-text('alice')")
+    site.say(b, "só entre nós")
+    a.wait_for_selector(".msg:has-text('só entre nós')")
+
+    b.reload()
+    b.wait_for_selector("input[type=text]")
+    b.click("button[type=submit]")  # the same name, typed (here remembered) again
+    b.wait_for_selector("text=Conversa recuperada")
+    for text in ("oi alice", "oi bob", "só entre nós"):
+        assert b.locator(f".msg:has-text('{text}')").count() == 1, text
+    assert b.locator(".msg.own:has-text('oi alice')").count() == 1  # still recognised as his own
+    assert "privada" in b.inner_text(".msg:has-text('só entre nós') .head")
+
+
+def test_a_new_window_with_the_same_name_gets_the_chat_back(site):
+    a, b = site.open("alice"), site.open("bob")
+    a.wait_for_selector("text=bob entrou no chat")
+    site.say(a, "antes de sair")
+    b.wait_for_selector(".msg.other:has-text('antes de sair')")
+    b.context.close()  # the browser window is closed
+    a.wait_for_selector("text=bob saiu do chat")
+    site.say(a, "enquanto você estava fora")
+
+    fresh = site.open(None)  # a brand new window, no memory of the old one, typing the same name
+    fresh.evaluate("() => localStorage.clear()")
+    site.login(fresh, "bob")
+    fresh.wait_for_selector("text=Conversa recuperada")
+    assert fresh.locator(".msg:has-text('antes de sair')").count() == 1
+    assert fresh.locator(".msg:has-text('enquanto você estava fora')").count() == 1
+
+
+def test_a_kicked_page_goes_back_to_the_login_and_a_banned_name_is_refused(site):
+    a, b = site.open("alice"), site.open("bob")
+    a.wait_for_selector("text=bob entrou no chat")
+    assert site.stack.chat.kick("bob")
+    b.wait_for_selector("input[type=text]")  # no reconnecting: the login page, with the reason
+    wait_for(lambda: "Usuário banido do servidor" in b.inner_text(".error"))
+    assert b.locator(".chat").count() == 0
+    b.wait_for_timeout(1500)
+    assert b.locator(".chat").count() == 0  # and it does not slip back in by itself
+    assert site.stack.humans() == ["alice"]
+
+    b.fill("input[type=text]", "bob")  # typing the kicked name again
+    b.click("button[type=submit]")
+    wait_for(lambda: b.locator(".error:not([hidden])").count() and "Usuário banido do servidor" in b.inner_text(".error"))
+    assert b.locator(".chat").count() == 0
+
+    b.fill("input[type=text]", "carol")  # another name is fine
+    b.click("button[type=submit]")
+    b.wait_for_selector(".chat")
