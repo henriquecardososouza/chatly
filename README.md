@@ -125,7 +125,8 @@ python -m client.main --name bob
 
 ### Interface web
 
-`python -m chatly --web` (ou `python -m web`, com o servidor já rodando) abre uma página em `http://<IP desta máquina>:9000`,
+Para iniciá-la: pelo botão **Iniciar web** da janela do servidor, ou `python -m chatly --web` (ou `python -m web`, com o servidor já rodando); no
+programa compilado, `chatly.exe --web`. Ela abre uma página em `http://<IP desta máquina>:9000`,
 acessível de qualquer dispositivo da rede local (a porta, o endereço de escuta e o limite de **15 usuários** simultâneos ficam
 em `[web]` no `config.toml`). Cada aba do navegador vira um cliente de chat próprio no servidor, com as mesmas funções do
 cliente Qt: privadas, `@bot`, respostas, Markdown, anexos e arquivos do bot (que viram downloads do navegador). **Recarregar
@@ -138,6 +139,35 @@ No Windows, o Firewall pergunta na primeira vez se o Python pode receber conexõ
 
 No chat, qualquer mensagem vai para todos. **Clique duas vezes** em um nome na barra lateral para uma mensagem privada, e
 use **`@bot sua pergunta`** para falar com o bot: a resposta aparece só para quem perguntou, junto da pergunta original.
+
+### Histórico, comandos e reconexão
+
+O servidor tem um **gerenciador de fila** que fica no ar junto com ele e guarda as mensagens da sessão em um arquivo SQLite
+(`data/chatly.db`, apagado e recriado quando o programa é aberto: parar e iniciar o servidor na janela mantém o histórico).
+Ele permite duas coisas (detalhes em
+[`docs/historico.md`](docs/historico.md)):
+
+- **`/enviar-historico @nome`**: quem entrou agora recebe todas as mensagens **públicas** de antes da sua entrada. As mensagens
+  antigas aparecem **no alto da conversa, em ordem, como se a pessoa estivesse lá**, e todos veem uma linha no ponto em que
+  aconteceu, como no WhatsApp: *"Fulano enviou o histórico da conversa para Ciclano"*. O comando e o `@nome` ganham selos
+  coloridos no campo de digitação (assim como o `@bot`, em amarelo), e o comando não aparece no chat. Cada pessoa recebe o
+  histórico uma vez; mensagens privadas e conversas com o bot nunca entram.
+- **Menu de sugestões**: ao digitar `/` ou `@`, abre-se um menu acima do campo de texto, como no prompt do Claude Code: `/` lista
+  os comandos e `@` as pessoas online (o bot primeiro). **↑/↓** navegam (dando a volta), **Enter** ou **Tab** escolhem (o clique
+  também), **Esc** fecha; com o menu fechado, Enter envia como sempre. Escolher `/enviar-historico` já abre a lista de pessoas.
+  Vale no Qt e na web, e no celular.
+- **Reconexão pelo nome**: se a janela é fechada ou a página recarregada, entrar de novo com o **mesmo nome** (em uma janela
+  nova ou antiga, no Qt ou na web) traz de volta o que a pessoa tinha recebido: o chat público, as privadas dela e as conversas
+  dela com o bot. Um cliente cuja rede cai reconecta sozinho e recebe só o que perdeu.
+
+Na janela do servidor há três botões: **Iniciar bot** (vira **Parar bot**) inicia o `bot.main` em outro processo, ligado àquele
+servidor; **Iniciar web** (vira **Parar web**) inicia a interface web (`python -m web`, o endereço aparece nos eventos); e
+**Conectar novo usuário** abre um `client.main` em um novo processo, já ligado ao servidor, com a tela de login. O que o bot e a
+web escrevem aparece no painel de eventos (se pararem com erro, uma caixa de mensagem explica) e nenhum deles abre janela de
+console, só a do cliente. Tudo é encerrado junto com a janela do servidor. Parar e iniciar o servidor de novo mantém o histórico, e o bot e a web que estavam ativos voltam com ele. **Expulsar** desconecta o participante
+e **bane o nome** (até o programa ser aberto de novo): o cliente volta à tela de login, sem reconectar, e quem tentar esse nome vê
+"Usuário banido do servidor". (`python -m server.main --stub` faz o botão iniciar o bot de teste, sem LLM.) Tudo que o servidor entrega é carimbado com a **hora do
+servidor**, que é a que ordena a conversa em todos os clientes (o relógio de cada máquina não interfere).
 
 ### Recursos do chat
 
@@ -153,9 +183,10 @@ use **`@bot sua pergunta`** para falar com o bot: a resposta aparece só para qu
     lidos por qualquer modelo; PDF, imagem, áudio e vídeo, só pelo Gemini. O bot não recebe arquivos compartilhados com
     outras pessoas (só fica sabendo, na transcrição, que `fulano anexou ata.pdf`).
 
-  Os arquivos recebidos são salvos em `~/Downloads/Chatly/` e aparecem como um botão na mensagem (clique para abrir).
+  Os arquivos recebidos são salvos na pasta `assets/` do programa (ao lado do `chatly.exe`, quando compilado; no navegador, são
+  downloads comuns) e aparecem como um botão na mensagem (clique para abrir).
 - **Receber arquivos do bot:** peça, por exemplo, *"gere um PDF com a ata e a transcrição desta conversa"*. O arquivo
-  também vai para `~/Downloads/Chatly/` e aparece como um botão na resposta. Só o autor da pergunta o recebe.
+  também vai para `assets/` e aparece como um botão na resposta. Só o autor da pergunta o recebe.
 - **Selecionar e copiar texto:** arraste o mouse sobre qualquer mensagem (também entre várias), dê duplo clique em uma
   palavra, `Ctrl+C` para copiar, `Ctrl+A` para selecionar tudo e `Esc` para limpar; o botão direito oferece "Copiar seleção"
   e "Copiar mensagem inteira". No painel do servidor, os textos e rótulos são selecionáveis e as tabelas aceitam seleção de
@@ -196,6 +227,21 @@ O modelo, a URL, o *timeout* (30 s) e o *prompt* de sistema ficam em `[bot]` no 
 o bot **responder sempre em português do Brasil**. Para demonstrar uma falha, desligue a internet (ou pare o Ollama, se for o
 backend) ou use `--llm-delay`: o autor da pergunta recebe um `BOT_ERR` com o motivo e o chat continua funcionando.
 
+## Compilar (.exe e .zip)
+
+```powershell
+pip install -r requirements-build.txt
+python scripts/build.py         # dist\chatly-windows.zip: o programa já compilado, em uma pasta compactada
+```
+
+Extraia o `.zip` e rode `chatly.exe`: não precisa de Python na máquina de destino. O `chatly.exe` **não tem janela de console** e
+abre **só a janela do servidor** (o bot e os clientes saem dos botões dela); `chatly-console.exe`, o mesmo programa com console,
+serve para diagnóstico. Os dois iniciam cada peça como subcomando (`chatly.exe client --name ana`, `chatly.exe --web` para a
+interface web…); ao lado deles ficam o `config.toml`, o
+`.env.example`, a pasta `certs/` (de teste) e, depois de usar, `assets/` e `data/`. Não há um `.exe` de arquivo único: sozinho
+ele não funcionaria (faltam a configuração, os certificados e o `.env`) e se descompactaria a cada processo. Detalhes em
+[`docs/compilacao.md`](docs/compilacao.md).
+
 ## Segurança (TLS)
 
 - **Links protegidos:** todos — humano↔servidor e bot↔servidor. Com `--no-tls` nenhum é protegido.
@@ -222,16 +268,18 @@ Chromium para o Playwright.
 ## Estrutura
 
 ```
-common/    protocol.py (quadros e envelope), netio.py (socket + lock de envio), files.py (blocos de arquivo), tls.py, config.py
-server/    core.py (accept, sessões, roteamento), log.py (registro de mensagens), bridge.py (threads -> Qt), gui/ (3 painéis)
-client/    netclient.py (rede, sem GUI), connection.py (a mesma rede com sinais do Qt), gui/ (login, janela de chat, bolhas)
+common/    protocol.py (quadros e envelope), netio.py (socket + lock de envio), files.py (blocos de arquivo), tls.py, config.py,
+           commands.py (/enviar-historico e os selos), paths.py e procs.py (rodar do código ou compilado)
+server/    core.py (accept, sessões, roteamento), queue_manager.py (fila + SQLite), log.py (registro de mensagens),
+           bridge.py (threads -> Qt), gui/ (3 painéis e o botão "Conectar novo usuário")
+client/    netclient.py (rede, sem GUI), connection.py (a mesma rede com sinais do Qt), gui/ (login, janela de chat, bolhas, campo com selos)
 bot/       bot_client.py (socket + pool), llm.py (Gemini/Ollama/API), history.py, context.py (transcrição), artifacts.py (arquivos e PDF)
 gui_common/ tema escuro (QSS), ícones e texto selecionável/copiável compartilhados
 certs/     gen_certs.sh
-chatly/    launcher.py e __main__.py (`python -m chatly`: inicia servidor, bot e, se pedido, a interface web)
+chatly/    launcher.py e __main__.py (`python -m chatly`: inicia servidor, bot e, se pedido, a interface web), components.py
 web/       app.py (rotas, sessões), session.py (um cliente de chat por navegador), static/ (a página)
-scripts/   wireshark_probe.py (mensagem conhecida para a captura)
-docs/      protocol.md, web.md, wireshark.md (procedimento das capturas), captures/, report/ (fonte do relatório)
+scripts/   wireshark_probe.py (mensagem conhecida para a captura), build.py (compilação)
+docs/      protocol.md, historico.md, web.md, compilacao.md, wireshark.md (procedimento das capturas), captures/, report/
 tests/
 run_demo.py
 ```
@@ -257,10 +305,13 @@ O procedimento para comparar a execução sem TLS com a execução com TLS está
   há `.docx` nem `.xlsx`. O PDF usa uma fonte do sistema (Arial ou DejaVu); sem ela, cai nas fontes básicas e perde caracteres
   fora do Latin-1.
 - Interface web: sem senha e em HTTP (use um proxy reverso com HTTPS para ir além da rede local), no máximo 15 navegadores ao
-  mesmo tempo (`web.max_sessions`), e sem persistência de sessão (recarregar a página sai do chat). Os arquivos recebidos
-  ficam na memória do servidor web enquanto a aba está aberta.
+  mesmo tempo (`web.max_sessions`). Recarregar a página sai do chat (a sessão não é retomada); entrar de novo com o mesmo nome
+  traz de volta as mensagens. Os arquivos recebidos ficam na memória do servidor web enquanto a aba está aberta.
 - Apenas um bot por servidor; ele recebe o chat público como contexto, mas só responde a `@bot`.
 - Em soquetes TLS não se deve usar *timeout* depois do handshake (veja o comentário em `Channel.settimeout`).
-- Mensagens para quem está offline não são guardadas. O mesmo vale para arquivos compartilhados: o servidor só os repassa, não
-  os guarda; quem não estava conectado na hora (ou entrou no meio do envio) vê o arquivo como indisponível. Os arquivos
-  recebidos são salvos sem pedir confirmação em `~/Downloads/Chatly/` (não são abertos automaticamente).
+- O histórico (banco SQLite) é só da sessão do servidor: some no próximo início, não é criptografado e quem lê o arquivo lê as
+  conversas privadas. Ele reconhece **nomes**, não pessoas: não há senha, então quem digitar o nome de alguém que está
+  desconectado recebe as mensagens dele. Arquivos não são guardados: o servidor só os repassa; no histórico, os anexos aparecem
+  como indisponíveis, e quem não estava conectado na hora (ou entrou no meio do envio) também vê o arquivo assim. Os arquivos
+  recebidos são salvos sem pedir confirmação em `assets/` (não são abertos automaticamente).
+- O pacote compilado leva certificados de **teste** (inclusive a chave privada do servidor).
