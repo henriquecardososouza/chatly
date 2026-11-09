@@ -15,7 +15,7 @@ protegido por TLS e um bot que usa um LLM. São três processos obrigatórios e 
 
 | Processo | Papel |
 |----------|-------|
-| servidor | aceita conexões, identifica participantes, roteia mensagens e exibe uma interface com participantes, mensagens e eventos |
+| servidor | aceita conexões, identifica participantes, roteia mensagens, guarda a sessão em um banco SQLite (gerenciador de fila) e exibe uma interface com participantes, mensagens e eventos |
 | cliente  | janela de chat (PySide6), um processo por usuário |
 | bot      | cliente sem interface: recebe perguntas, chama o LLM por HTTP e responde pelo servidor, como qualquer participante |
 | web (opcional) | serve a interface no navegador (`python -m web`, porta 9000); cada aba vira um cliente comum do servidor, pelo mesmo protocolo e TLS |
@@ -40,7 +40,11 @@ continua sendo um socket TCP comum, com threads.
 | `common/netio.py` | `recv_exact`, `send_msg` com lock por socket, classe `Channel` |
 | `common/tls.py` | contextos TLS de servidor e de cliente |
 | `common/config.py` | leitura do `config.toml` e sobrescritas por linha de comando |
-| `server/core.py` | aceitação, sessões, registro, roteamento, pedidos pendentes e watchdog |
+| `server/core.py` | aceitação, sessões, registro, roteamento, pedidos pendentes, watchdog, histórico e `/enviar-historico` |
+| `server/queue_manager.py` | gerenciador de fila: thread que grava as mensagens em SQLite (recriado quando o programa abre) e serve o histórico |
+| `common/commands.py` | o comando `/enviar-historico` e as regras dos selos do campo de digitação |
+| `common/paths.py`, `common/procs.py` | onde ficam os arquivos e como iniciar cada peça, do código ou compilado |
+| `scripts/build.py` | compilação com PyInstaller: `.exe` único e pacote `.zip` |
 | `server/bridge.py` | ponte das threads do servidor para os sinais do Qt |
 | `server/gui/` | os três painéis (participantes, mensagens, eventos) |
 | `client/netclient.py` | núcleo do cliente sem Qt: socket, thread receptora e escritora, reconexão, envio de anexos (usado pela janela e pelo módulo web) |
@@ -73,6 +77,8 @@ Especificação completa em [`docs/protocol.md`](../protocol.md). Resumo:
 | servidor | `accept` | `accept()` em laço (com *timeout* curto para poder encerrar) |
 | servidor | `conn-N` (uma por conexão) | handshake TLS, leitura do `HELLO` e laço de leitura da sessão |
 | servidor | `watchdog` | a cada 0,5 s expira pedidos ao bot com prazo vencido (45 s) |
+| servidor | `queue-manager` | recebe as mensagens por uma fila e as grava em lotes no SQLite, sem que as threads de roteamento toquem no banco |
+| servidor | `history` (curta) | entrega o histórico de `/enviar-historico`, para um receptor lento não parar a leitura de quem enviou |
 | cliente  | principal | interface Qt |
 | cliente  | `receiver` / `writer` | lê quadros e emite sinais / envia a partir de uma fila, sem travar a digitação |
 | bot      | principal | laço de recepção: só lê quadros e submete `BOT_REQ` ao pool |
@@ -86,6 +92,9 @@ Especificação completa em [`docs/protocol.md`](../protocol.md). Resumo:
 | `ChatServer._users_lock` | ordem de entrega das listas de usuários (`USERS`) |
 | lock de escrita por socket (`Channel`) | impede que quadros de threads diferentes se misturem |
 | `History._lock` | o histórico do bot (um deque por usuário) |
+| `QueueManager._seq_lock` | a numeração das mensagens (número e entrada na fila são um só passo) |
+| `QueueManager._db_lock` | a conexão SQLite, compartilhada entre a thread que grava e as que leem |
+| `ClientSession._gate` | retém o que chega ao vivo para uma sessão enquanto o histórico é reenviado a ela |
 
 Regras: (1) copiar um instantâneo sob a trava e **enviar fora dela**; (2) nenhuma thread de rede toca em widgets: elas
 emitem sinais do Qt, que a interface recebe em sua própria thread; (3) toda saída de sessão passa por um único caminho de
@@ -102,6 +111,41 @@ pedidos de todos, se quem saiu foi o bot), fecha o socket e avisa os demais.
   operam após o handshake) não houve nenhuma falha em mais de 70 execuções de estresse. O *timeout* é usado somente
   durante o handshake.
 
+### Histórico e reconexão
+
+O gerenciador de fila (`server/queue_manager.py`) fica no ar junto com o servidor. Toda mensagem entregue (pública, `DM`, e
+as conversas de cada pessoa com o bot) entra em uma fila e é gravada por uma thread própria no SQLite (`data/chatly.db`), que é
+**apagado e recriado quando o programa é aberto** (parar e iniciar o servidor na janela mantém o histórico, os membros e os
+banimentos, porque a janela entrega o mesmo gerenciador a cada servidor que cria). Duas funções usam esse banco (detalhes em [`docs/historico.md`](../historico.md)
+e protocolo na seção 8 de [`docs/protocol.md`](../protocol.md)):
+
+- **`/enviar-historico @nome`**: o servidor reconhece o comando (que não é transmitido) e envia à pessoa indicada as mensagens
+  **públicas** de antes da entrada dela, uma única vez. Os clientes as colocam **no alto da conversa, por hora**, como se a pessoa
+  estivesse lá, e todos veem uma linha do sistema no ponto em que aconteceu ("Fulano enviou o histórico da conversa para
+  Ciclano"). O comando e o nome ganham selos coloridos no campo de digitação (no Qt e na web), e ao digitar `/` ou `@` abre-se
+  um menu de sugestões navegável pelas setas (Enter escolhe, Esc fecha).
+- **Reconhecimento do nome**: quem entra de novo com um nome já visto (janela nova ou página recarregada) recebe o que tinha
+  recebido: o chat público desde que entrou, as privadas e as conversas com o bot. Um cliente que reconecta depois de uma queda
+  envia `since` e recebe só o que perdeu.
+
+Como a ordem da conversa passa a depender da hora das mensagens, o servidor carimba tudo que roteia com o **seu** relógio (o
+relógio de cada máquina não influi). Para o reenvio não se misturar com o chat ao vivo, a sessão do receptor *retém* as mensagens novas (`hold`) até o reenvio
+terminar, e então as entrega descartando as que o reenvio já levou (pelo `id`). Um teste com 400 mensagens antigas e outras
+chegando ao mesmo tempo confere que não há intercalação nem repetição. O servidor tem ainda o botão **Conectar novo usuário**,
+que abre um `client.main` em outro processo, já ligado a ele.
+
+### Compilação
+
+`python scripts/build.py` gera, com o PyInstaller, o pacote `chatly-windows.zip`: o programa compilado em uma pasta, com o
+`chatly.exe` (sem janela de console, abre só a janela do servidor, cujos botões **Iniciar bot** e **Conectar novo usuário**
+iniciam o bot e os clientes em outros processos), o `chatly-console.exe` (o mesmo programa com console, para diagnóstico e para
+os processos auxiliares, que rodam sem janela e têm a saída lida por pipe), a configuração, o `.env.example` e certificados de
+teste. Não há `.exe` de arquivo único: sozinho ele não teria
+configuração, certificados nem `.env`, e se descompactaria a cada processo (servidor, bot, web e clientes são processos). O
+mesmo executável inicia cada peça como subcomando (`chatly.exe server`, `client`, `bot`, `web`), os arquivos recebidos vão para
+a pasta `assets/` do programa, e o build termina com um teste de fumaça de cada componente
+([`docs/compilacao.md`](../compilacao.md)).
+
 ## 5. Interface do servidor
 
 Três painéis em uma janela, atualizados ao vivo por sinais (modelos `QAbstractTableModel` e `QTableView`):
@@ -114,7 +158,8 @@ Três painéis em uma janela, atualizados ao vivo por sinais (modelos `QAbstract
   conexão, identificação, desconexão, roteamento, pedidos e respostas do bot, *timeouts*, resultado do handshake TLS e
   erros.
 - **Barra de ferramentas:** iniciar/parar o servidor, endereço e modo (TLS ou texto simples), contadores (clientes,
-  mensagens e pedidos pendentes ao bot) e botão para expulsar o participante selecionado.
+  mensagens e pedidos pendentes ao bot) e botão para expulsar o participante selecionado, o que **bane o nome**: o cliente
+  volta ao login (sem reconectar) e quem tentar o nome recebe "Usuário banido do servidor".
 
 [PREENCHER: captura de tela do servidor com 3 humanos e o bot conectados — `docs/captures/servidor.png`]
 
@@ -226,7 +271,7 @@ pergunta (carga do modelo)]
 
 ## 9. Testes e evidências
 
-Execução: `python -m pytest -q`. Resultado na última execução: **449 testes, todos passando** (saída completa em
+Execução: `python -m pytest -q`. Resultado na última execução: **690 testes, todos passando** (saída completa em
 `docs/captures/pytest.txt`). Os testes do navegador usam o Edge instalado, pelo Playwright, e são ignorados se ele não
 existir.
 
@@ -237,7 +282,7 @@ existir.
 | `test_routing.py` | 30 | roteamento com sockets falsos: entrada, nomes duplicados, `MSG`, `DM`, fluxo do bot, *timeout*, saída do autor e do bot, desconexões, expulsão |
 | `test_server_features.py` | 30 | ids, respostas com citação montada pelo servidor (e privacidade), histórico reenviado ao bot, repasse de arquivos ao bot, a todos ou a uma pessoa (sem chamar o bot) |
 | `test_concurrency.py` | 6 | sockets reais: 25 entradas simultâneas, corrida pelo mesmo nome, saída em massa, *broadcasts* sem intercalar, quadros lixo e gigantes |
-| `test_client.py` | 8 | conexão, reconexão, login recusado, bolhas, "pensando…" e resposta do bot |
+| `test_client.py` | 15 | conexão, reconexão, login recusado, bolhas, "pensando…" e resposta do bot; janela nova com o mesmo nome recebe o chat de volta; o histórico enviado entra no alto da conversa por hora, com a linha no fim; mensagens reenviadas e a pergunta ao bot no lugar certo; o menu `@` na janela |
 | `test_login_dialog.py` | 15 | tela de login só com o nome e o "@" fixo, validação, servidor e TLS vindos da configuração |
 | `test_client_features.py` | 27 | respostas, anexos (compartilhar, privado, para o bot), arquivos recebidos, Markdown e layout das bolhas, com servidor e bot reais |
 | `test_selection.py` | 13 | seleção de texto nas bolhas: arrastar, duplo clique, várias mensagens, `Ctrl+C`/`Ctrl+A`, realce pintado |
@@ -250,10 +295,20 @@ existir.
 | `test_history.py` | 7 | limite de 3 pares, isolamento entre usuários, pares atômicos sob concorrência |
 | `test_tls.py` | 12 | TLS ponta a ponta com certificados do `gen_certs.sh`, recusas, bot e cliente gráfico por TLS, estresse |
 | `test_wire_visibility.py` | 2 | o que um observador vê no fio, com e sem TLS |
-| `test_web_session.py` | 29 | a sessão web contra servidor e bot reais: entrada, mensagens, privadas, respostas, anexos, limites, reconexão e saída |
+| `test_web_session.py` | 31 | a sessão web contra servidor e bot reais: entrada, mensagens, privadas, respostas, anexos, limites, reconexão e saída |
 | `test_web_app.py` | 34 | o aplicativo web de verdade (uvicorn + WebSocket): login, limite de 15 sessões, aba duplicada, *ping*, upload e download, origem e cabeçalhos de segurança, encerramento |
-| `test_web_browser.py` | 23 | páginas reais no Edge: conversa entre navegadores, bot, Markdown sem executar HTML, anexos, menu de contexto, recarregar a página sai do chat, e no celular: cabeçalho compacto, gaveta de usuários, altura que acompanha o teclado, selo amarelo do `@bot` |
-| `test_config.py`, `test_launcher.py` | 24 | configuração, `.env` e o *launcher* (`python -m chatly --web`, `python -m chatly` e a demonstração), com suas opções |
+| `test_web_browser.py` | 28 | páginas reais no Edge: conversa entre navegadores, bot, Markdown sem executar HTML, anexos, menu de contexto, recarregar a página sai do chat, e no celular: cabeçalho compacto, gaveta de usuários, altura que acompanha o teclado; selos do `@bot` e do `/enviar-historico` (iguais às regras do Python); o comando; página recarregada ou janela nova recebem as mensagens de volta |
+| `test_ban.py` | 13 | expulsar bane o nome (qualquer caixa, sobrevive à reinicialização): o cliente não reconecta e volta ao login com "Usuário banido do servidor" (Qt, sessão web e navegador), e o nome banido é recusado |
+| `test_restart.py` | 8 | parar e iniciar o servidor mantém o histórico, quem já recebeu o histórico, as citações de respostas e os banimentos; o banco só é recriado quando o programa abre |
+| `test_web_menu.py` | 10 | a página no navegador: o histórico vai para o alto e a linha para o fim; a página que volta mostra tudo na ordem em que aconteceu; o menu `/` e `@` (setas, Enter, Tab, clique, Esc, filtro, as mesmas regras do Python, o celular) |
+| `test_config.py`, `test_launcher.py` | 28 | configuração (inclusive `[storage]`), `.env` e o *launcher* (`python -m chatly --web`, `python -m chatly` e a demonstração), com suas opções |
+| `test_queue_manager.py` | 18 | a fila e o SQLite: numeração, leituras que esperam a gravação, audiência, banco apagado e recriado a cada início, gravação ao parar, 800 gravações de 8 threads |
+| `test_server_history.py` | 25 | `/enviar-historico` (alvo, uma vez, erros, só o público de antes da entrada, a linha para todos), hora do servidor, nome reconhecido (janela nova, maiúsculas, bot, privadas), `since`, reenvio sem intercalar nem repetir e a retenção de mensagens ao vivo |
+| `test_resume.py` | 3 | cliente real por sockets reais: reconexão pede só o que perdeu; janela nova com o mesmo nome recebe o chat; primeira conexão não recebe nada |
+| `test_commands.py` | 59 | a gramática do comando, as regras dos selos e as do menu (o que se digita, quem aparece, o que a escolha insere) |
+| `test_chat_input.py` | 23 | o campo do Qt: os selos ficam exatamente sobre o texto desenhado (medido numa renderização real, o que pega o desvio causado pela margem do campo); o menu de sugestões (abre com `/` e `@`, filtra, setas dão a volta, Enter/Tab/clique escolhem, Esc fecha, enviar com o menu fechado) |
+| `test_server_clients.py` | 29 | os botões da janela do servidor: "Conectar novo usuário" (outro processo, sem janela de console, termina com a janela); "Iniciar bot" e "Iniciar web" (saída nos eventos, caixa de mensagem se pararem com erro, independentes, encerrados e **retomados** quando o servidor é parado e iniciado de novo); as linhas de comando |
+| `test_build.py` | 34 | a receita do build (pacote `.zip` com `chatly.exe` sem console e `chatly-console.exe`), os arquivos ao lado do executável, o programa compilado abrindo só a janela do servidor (e o *launcher* só se pedido), processos auxiliares sem janela e com a saída lida por pipe em UTF-8 e linha a linha, fluxos padrão de um programa sem console, a pasta `assets/` e o encerramento de toda a árvore de processos |
 
 **Checklist da demonstração** (`python run_demo.py` sobe tudo e imprime o roteiro; `python -m chatly` sobe só servidor e bot):
 
@@ -276,6 +331,7 @@ existir.
 - Histórico do bot em memória, limitado a 3 pares por usuário; pedidos em andamento se perdem se o bot cair (o autor
   recebe `BOT_ERR`).
 - Um bot por servidor; o bot só responde a `@bot` e não lê a conversa pública.
-- Mensagens para quem está offline não são guardadas.
+- O histórico é do programa em execução: o banco é recriado quando ele abre, não é criptografado e reconhece **nomes**, não
+  pessoas (sem senha, quem digita o nome de alguém desconectado recebe as mensagens dele). Arquivos não são guardados.
 - Em soquetes TLS não se usa *timeout* após o handshake (veja a seção 4).
 - Não foi possível validar, neste rascunho, a execução com um modelo real do Ollama nem as capturas do Wireshark.
