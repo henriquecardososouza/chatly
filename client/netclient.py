@@ -19,13 +19,15 @@ from pathlib import Path
 from common import protocol
 from common.files import FileTransferError, chunk_messages, guess_mime, new_file_id, safe_filename
 from common.netio import Channel
-from common.protocol import Message, MsgType, ProtocolError
+from common.protocol import BANNED, SERVER, Message, MsgType, ProtocolError
 
 log = logging.getLogger("netclient")
 
 CONNECT_TIMEOUT = 5.0
 HANDSHAKE_TIMEOUT = 10.0
 MAX_BACKOFF = 10.0
+# Messages the server stores and replays: the newest one we saw tells it where to resume after a reconnection.
+STORED_TYPES = (MsgType.MSG, MsgType.DM, MsgType.BOT_REQ, MsgType.BOT_RESP, MsgType.BOT_ERR)
 
 
 class Rejected(Exception):
@@ -69,6 +71,11 @@ def _noop(*_: object) -> None:
     pass
 
 
+def _is_stored(msg: Message) -> bool:
+    """Whether the server keeps this message (and so can replay it). Its one-person notices have no id: they are not."""
+    return msg.type in STORED_TYPES and not (msg.type is MsgType.MSG and msg.sender == SERVER and msg.id is None)
+
+
 class NetClient:
     def __init__(
         self,
@@ -79,7 +86,7 @@ class NetClient:
         *,
         on_state: Callable[[str], None] = _noop,  # connecting | connected | reconnecting | disconnected
         on_message: Callable[[Message], None] = _noop,
-        on_login_failed: Callable[[str], None] = _noop,  # the first attempt failed; no retry
+        on_login_failed: Callable[[str], None] = _noop,  # the first attempt failed, or the name was banned; no retry
         on_send_failed: Callable[[str], None] = _noop,  # something we were asked to send could not be
     ) -> None:
         self.host, self.port, self.name = host, port, name
@@ -89,6 +96,8 @@ class NetClient:
         self._stop = threading.Event()
         self._channel: Channel | None = None
         self._ever_connected = False
+        self._banned = False  # the server kicked us: never reconnect, go back to the login
+        self._seen_until: float | None = None  # server timestamp of the newest chat message received
         self._outbox: queue.Queue[Message | _Upload | None] = queue.Queue()
         self._threads: list[threading.Thread] = []
 
@@ -171,6 +180,7 @@ class NetClient:
                 channel = self._open()
             except (Rejected, OSError, ProtocolError) as exc:
                 reason = describe_error(exc)
+                self._banned = reason == BANNED
             else:
                 self._ever_connected = True
                 delay = 1.0
@@ -179,8 +189,11 @@ class NetClient:
                 self._read_loop(channel)
                 self._channel = None
                 channel.close()
-                reason = "conexão perdida"
+                reason = BANNED if self._banned else "conexão perdida"
             if self._stop.is_set():
+                break
+            if self._banned:  # kicked, or the name is banned: retrying would only be refused again
+                self._notify(self._on_login_failed, BANNED)
                 break
             if not self._ever_connected:
                 self._notify(self._on_login_failed, reason)
@@ -198,10 +211,14 @@ class NetClient:
                 sock = self._ssl_context.wrap_socket(sock, server_hostname=self.host)
             channel = Channel(sock, f"{self.host}:{self.port}", self._ssl_context is not None)
             channel.settimeout(HANDSHAKE_TIMEOUT)
-            channel.send(protocol.make(MsgType.HELLO, self.name, protocol.hello_content(self.name, "human")))
+            # After a drop this window already shows the chat up to `_seen_until`: ask only for what came later.
+            since = self._seen_until if self._ever_connected else None
+            channel.send(protocol.make(MsgType.HELLO, self.name, protocol.hello_content(self.name, "human", since)))
             while True:
                 reply = channel.recv()
                 if reply.type is MsgType.WELCOME:
+                    if self._seen_until is None:
+                        self._seen_until = reply.ts  # the server's clock, so it is comparable with stored messages
                     break
                 if reply.type is MsgType.ERROR:
                     raise Rejected(reply.content)
@@ -214,7 +231,13 @@ class NetClient:
     def _read_loop(self, channel: Channel) -> None:
         try:
             while True:
-                self._notify(self._on_message, channel.recv())
+                msg = channel.recv()
+                if msg.type is MsgType.ERROR and msg.content == BANNED:
+                    self._banned = True  # the connection is closed right after; `_run` sees the flag
+                    continue
+                if _is_stored(msg) and (self._seen_until is None or msg.ts > self._seen_until):
+                    self._seen_until = msg.ts
+                self._notify(self._on_message, msg)
         except (OSError, ProtocolError):
             pass
 
