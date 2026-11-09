@@ -375,6 +375,7 @@ def test_sending_while_disconnected_is_refused():
 
 def test_empty_sends_and_unknown_commands_are_ignored(server, open_session):
     session, events = connected(open_session, "alice")
+    events.wait_msg("alice entrou no chat")  # everything the connection itself produces has arrived
     before = len(events.items)
     session.handle_command({"t": "send", "text": "   "})
     session.handle_command({"t": "inexistente"})
@@ -457,3 +458,40 @@ def test_closing_leaves_the_chat_and_silences_the_session(server, open_session):
     assert len(events.items) == count
     session.close()  # idempotent
     assert info["id"]
+
+
+# ---- history and returning names ----------------------------------------------------------
+def test_the_history_command_goes_out_as_a_public_message_even_in_a_private_conversation(server, open_session):
+    alice, alice_events = connected(open_session, "alice")
+    alice.handle_command({"t": "send", "text": "mensagem antiga", "dm": None, "reply_to": None, "uploads": []})
+    alice_events.wait_msg("mensagem antiga")
+    bob = human(server, "bob")
+    alice.handle_command({"t": "send", "text": "/enviar-historico @bob", "dm": "bob", "reply_to": None, "uploads": []})
+    bob.wait(MsgType.MSG, "alice enviou o histórico da conversa para bob")
+    assert "mensagem antiga" in [m.content for m in bob.got(MsgType.MSG)]
+    assert not bob.got(MsgType.DM)  # it was not sent to bob as a private message
+    badge = alice_events.wait_msg("alice enviou o histórico da conversa para bob")  # everyone sees it
+    assert badge["kind"] == "system" and badge["placed"]
+
+
+def test_a_session_with_the_same_name_gets_back_the_messages_of_the_one_before(server, open_session):
+    first, first_events = connected(open_session, "alice")
+    bob = human(server, "bob")
+    bob.say("oi alice")
+    first_events.wait_msg("oi alice")
+    bob.dm("alice", "só para você")
+    wait_for(lambda: any(m["private_to"] for m in first_events.messages()))
+    first.close()  # the page was reloaded or closed
+    bob.say("alice, você saiu?")
+
+    second, events = connected(open_session, "alice")
+    wait_for(lambda: any(m["text"].startswith("Bem-vindo(a) de volta, alice!") for m in events.messages()))
+    texts = [m["text"] for m in events.messages()]
+    assert {"oi alice", "só para você", "alice, você saiu?"} <= set(texts)
+    private = events.find("só para você")
+    assert private["private_to"] == "alice" and private["kind"] == "other"
+    notice = next(t for t in texts if t.startswith("Bem-vindo(a) de volta, alice!"))
+    assert events.find(notice)["kind"] == "system"
+    assert texts.index("oi alice") < texts.index(notice)  # the recovered messages come first
+    assert events.find("oi alice")["placed"] and events.find("só para você")["placed"]  # the page puts them in place by time
+    assert not events.find(notice)["placed"] or events.find(notice)["ts"] >= events.find("oi alice")["ts"]
