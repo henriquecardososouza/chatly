@@ -71,7 +71,7 @@ comparação de nomes ignora maiúsculas e minúsculas (`Alice` e `alice` não p
 
 | Tipo       | Direção                                  | Finalidade                                                                    |
 |------------|------------------------------------------|-------------------------------------------------------------------------------|
-| `HELLO`    | cliente → servidor                       | primeira mensagem; `content` = `{"name": "...", "role": "human"\|"bot"}`      |
+| `HELLO`    | cliente → servidor                       | primeira mensagem; `content` = `{"name": "...", "role": "human"\|"bot"}` (e, ao reconectar, `"since"`: seção 8) |
 | `WELCOME`  | servidor → cliente                       | handshake aceito                                                              |
 | `ERROR`    | servidor → cliente                       | handshake recusado ou erro de uso/protocolo (texto em português)              |
 | `USERS`    | servidor → todos                         | lista de participantes: `[{"name": "...", "role": "..."}]`                    |
@@ -105,10 +105,13 @@ chat" / "fulano saiu do chat"). Isso acontece também quando a conexão cai sem 
 serializados por um lock próprio: sem isso, duas saídas simultâneas poderiam entregar as listas fora de ordem e deixar
 um cliente com a lista antiga.
 
+**Nome já conhecido.** Se o nome é de alguém que já esteve neste chat (nesta sessão do servidor), o servidor devolve o que
+essa pessoa recebeu; veja a seção 8.
+
 **Mensagem pública (`MSG`).** O servidor ignora mensagens só com espaços, **sobrescreve** `from` com o nome da sessão
 (o cliente não consegue se passar por outro), zera `to` e `req_id` e entrega a **todos, inclusive ao remetente** (o
-remetente exibe a própria mensagem quando ela volta, o que garante a mesma ordem para todos). O `ts` do remetente é
-preservado.
+remetente exibe a própria mensagem quando ela volta, o que garante a mesma ordem para todos). O servidor
+carimba o `ts` com o seu relógio (veja a seção 8).
 
 **Mensagem privada (`DM`).** `to` é obrigatório. Vai para o destinatário e uma cópia volta ao remetente. Erros (`ERROR`,
 conexão mantida): sem destinatário, usuário offline, ou destinatário igual ao bot (o bot só é acessado por `@bot`).
@@ -131,7 +134,10 @@ Se o `reply_to` for desconhecido, expirado ou não puder ser citado, a mensagem 
 servidor registra um aviso.
 
 **Erros após o handshake.** `ERROR` com texto explicativo e a conexão continua, exceto em erro de quadro/esquema
-(conexão derrubada) e em expulsão pelo servidor (`ERROR` "Você foi desconectado pelo servidor" e fechamento).
+(conexão derrubada) e em expulsão pelo servidor: o servidor **bane o nome** até o programa ser aberto de novo, manda `ERROR`
+"Usuário banido do servidor" e fecha. Esse texto (`BANNED` em `common/protocol.py`) é parte do protocolo: o cliente que o recebe,
+ou que o recebe como resposta a um `HELLO`, **não reconecta** e volta ao login com esse motivo. A recusa vale para o nome em
+qualquer caixa e sobrevive a parar e iniciar o servidor.
 
 ## 5. Bot
 
@@ -256,3 +262,52 @@ concluídos ainda não usados, e descarta qualquer um não reivindicado em 5 min
 - Tipos que o cliente não deve enviar (`WELCOME`, `USERS`, `BOT_REQ`, `ERROR`, um segundo `HELLO`…): `ERROR`,
   conexão mantida.
 - O campo `from` é sempre reescrito pelo servidor com o nome autenticado da sessão.
+
+## 8. Histórico, reconhecimento do nome e `/enviar-historico`
+
+O servidor guarda toda mensagem entregue em um banco SQLite (o *gerenciador de fila*, veja
+[`historico.md`](historico.md)). O banco é apagado e recriado quando o **programa** é aberto (parar e iniciar o servidor de novo na
+janela mantém tudo), então "histórico" significa o desta sessão do programa. Nada disso cria tipos novos: o que sai do banco são as próprias mensagens (mesmos campos, mesmo `id`,
+mesmo `ts` e mesmo `quote` de quando foram ditas), reenviadas a quem tem direito a elas.
+
+**Quem recebe o quê.** Uma mensagem pública é de todos; uma `DM` só das duas pessoas; uma pergunta ao bot e a resposta dele
+(`BOT_REQ`, `BOT_RESP`, `BOT_ERR`), só de quem perguntou. Nada privado vai a outra pessoa.
+
+**Reconhecimento do nome (`HELLO`).** Digitar de novo um nome que o servidor já viu (sem diferenciar maiúsculas), em uma
+janela nova ou antiga, devolve o que essa pessoa recebeu, logo depois do `WELCOME` e antes dos avisos de entrada:
+
+| `HELLO`                          | Quando                                  | O servidor envia                                                                                  |
+|----------------------------------|-----------------------------------------|---------------------------------------------------------------------------------------------------|
+| sem `since`                      | janela nova (ou aba recarregada)        | tudo que a pessoa tinha direito a ver desde que entrou pela primeira vez (ou desde o início do chat, se ela já recebeu o histórico anterior): o chat público, suas `DM` e suas conversas com o bot |
+| `"since": <ts>`                  | o mesmo cliente reconectando após uma queda | só o que veio depois de `ts` (o `ts` da última mensagem que ele viu, no relógio do servidor)    |
+
+Um nome nunca visto não recebe nada (a pessoa nova usa `/enviar-historico`). Uma pergunta ao bot que ficou sem resposta
+não é reenviada (ficaria "pensando…" para sempre). O cliente envia `since` sozinho ao reconectar (`client/netclient.py`);
+os clientes que não o conhecem simplesmente não o enviam.
+
+**Enquadramento do reenvio.** As mensagens reenviadas vêm como foram ditas, sem cabeçalho: o cliente as coloca **onde a hora
+delas manda** (veja abaixo). Depois do último reenvio o servidor manda um único aviso (`MSG` de `server`, sem `id`, só para essa
+pessoa, nunca guardado nem transmitido): "Bem-vindo(a) de volta, ana! Conversa recuperada (12 mensagens)." ou, para quem só
+reconectou, "Conexão restabelecida: mensagens perdidas recuperadas (3 mensagens)." Durante o reenvio, o que chega ao vivo fica
+retido e sai depois dele, sem repetir o que o reenvio já entregou (confere-se pelo `id`).
+
+**A hora do servidor.** O servidor carimba `ts` com o **seu relógio** em toda `MSG`, `DM` e `BOT_RESP` que roteia (o `ts` que o
+cliente enviou é descartado, como o `from` e o `id`). Os clientes mantêm as mensagens em ordem de `ts`: uma mensagem nova é a
+mais recente e vai para o fim; uma reenviada é mais velha e entra entre as antigas. Por isso o relógio de cada máquina não
+influi na ordem, nem no `since` (que é um `ts` do servidor). Anexos voltam só como metadados: os clientes os mostram como indisponíveis, porque o servidor nunca guarda
+arquivos (seção 6).
+
+**`/enviar-historico @nome`.** É uma `MSG` pública comum, mas o servidor a reconhece, **não a transmite** e a executa:
+
+- envia à pessoa indicada todas as mensagens **públicas** de antes da entrada dela (as mais recentes, até 5 000), que o cliente
+  coloca no alto da conversa por hora;
+- transmite a **todos** uma linha do sistema, guardada como as outras mensagens públicas: "ana enviou o histórico da conversa
+  para bia" (um `MSG` de `server`, com `id`). Chega ao destinatário depois do histórico;
+- cada pessoa recebe esse histórico uma única vez; depois dele, ao reentrar com o mesmo nome, ela recebe também o que veio
+  antes da sua primeira entrada.
+
+Erros (`ERROR`, conexão mantida): sem argumento ou com argumentos demais ("Uso: /enviar-historico @usuário"), nome
+inválido, usuário offline, alvo é o bot, ou a pessoa já recebeu o histórico. Se não houve nada antes da entrada dela, quem
+enviou recebe só um aviso ("Não há mensagens anteriores à entrada de @nome.") e ninguém vê a linha. Só vale em `MSG` sem anexos; dentro de uma `DM`, o texto é uma mensagem como outra qualquer. Os clientes sempre
+enviam o comando como `MSG`, mesmo numa conversa privada. A gramática (`common/commands.py`) é `/enviar-historico` no início,
+um espaço e `@nome` (o `@` é opcional ao enviar; o nome segue a regra da seção 2).
