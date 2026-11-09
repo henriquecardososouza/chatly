@@ -14,6 +14,8 @@
   --error: #f85149;
   --badge: rgba(250, 204, 21, .4);        /* the yellow mark around an @bot that will call the bot */
   --badge-edge: rgba(250, 204, 21, .95);
+  --cmd: rgba(91, 124, 250, .4);          /* the blue mark around a /command */
+  --cmd-edge: rgba(118, 144, 255, .95);
   --radius: 14px;
   --mono: "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", "Courier New", monospace;
 }
@@ -198,7 +200,7 @@ a.chip:hover { background: var(--surface); }
 .chip-btn:hover { background: var(--border); }
 .chip-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip-btn.uploading { opacity: .6; cursor: progress; }
-.composer { display: flex; gap: 8px; }
+.composer { position: relative; display: flex; gap: 8px; }
 .field {
   position: relative; flex: 1; min-width: 0; background: var(--surface); border: 1px solid var(--border);
   border-radius: 10px;
@@ -214,10 +216,9 @@ a.chip:hover { background: var(--surface); }
   pointer-events: none; color: transparent; white-space: pre;
 }
 .mirror span { display: inline-block; white-space: pre; }
-.mirror mark {
-  color: transparent; background: var(--badge); border-radius: 6px;
-  box-shadow: 0 0 0 2px var(--badge); outline: 1px solid var(--badge-edge); outline-offset: 2px;
-}
+.mirror mark { color: transparent; border-radius: 6px; outline-width: 1px; outline-style: solid; outline-offset: 2px; }
+.mirror mark.mention { background: var(--badge); box-shadow: 0 0 0 2px var(--badge); outline-color: var(--badge-edge); }
+.mirror mark.command { background: var(--cmd); box-shadow: 0 0 0 2px var(--cmd); outline-color: var(--cmd-edge); }
 .icon-btn {
   width: 42px; flex: none; background: var(--surface-alt); border: 0; border-radius: 10px; padding: 0;
   display: grid; place-items: center; color: var(--muted);
@@ -297,3 +298,17 @@ a.chip:hover { background: var(--surface); }
   .field input[type="text"] { padding: 12px; }
   .mirror { font-size: 16px; }
 }
+
+/* ---- the "/" and "@" suggestion menu, above the message box -------------------------------------- */
+.suggest {
+  position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 15; margin: 0; padding: 4px; list-style: none;
+  width: min(420px, 100%); max-height: 216px; overflow-y: auto;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 -8px 28px rgba(0, 0, 0, .45);
+}
+.suggest li {
+  display: flex; align-items: baseline; gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer; user-select: none;
+}
+.suggest li.active { background: var(--accent); color: var(--on-accent); }
+.suggest .label { font-weight: 600; white-space: nowrap; }
+.suggest .hint { color: var(--muted); font-size: .85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.suggest li.active .hint { color: rgba(255, 255, 255, .8); }

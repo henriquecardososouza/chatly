@@ -5,6 +5,14 @@
   "use strict";
 
   const NAME_RE = /^[A-Za-z0-9_.-]{1,32}$/;
+  // Same rules as common/commands.py (a test keeps the two in step): the command and the name after it.
+  const COMMAND = "/enviar-historico";
+  const COMMAND_RE = /^\s*\/enviar-historico(?=\s|$)/;
+  const COMMAND_TARGET_RE = /^(\s+)(@[A-Za-z0-9_.-]{1,32})(?=\s|$)/;
+  // The menu that opens when typing "/" or "@": the same rules as common/commands.py (a test compares them).
+  const COMMANDS = [{ name: COMMAND, hint: "Envia o histórico do chat a quem entrou depois" }];
+  const COMMAND_TOKEN_RE = /^\s*(\/[A-Za-z-]*)$/;
+  const MENTION_TOKEN_RE = /(?:^|\s)(@[A-Za-z0-9_.-]*)$/;
   const app = document.getElementById("app");
   const md = window.markdownit({ html: false, linkify: true });
 
@@ -23,7 +31,7 @@
 
   const state = {
     ws: null, name: "", info: null, connection: "connecting", failure: null,
-    users: [], dm: null, reply: null, attachments: [], uploading: 0, dropDepth: 0,
+    users: [], dm: null, reply: null, attachments: [], uploading: 0, dropDepth: 0, lastPlaced: null, menu: null,
   };
   let ui = {}; // the chat screen's elements, filled by showChat()
 
@@ -229,6 +237,7 @@
     state.dm = null;
     state.reply = null;
     state.attachments = [];
+    state.menu = null;
 
     const secure = tls && location.protocol === "https:";
     ui = {
@@ -238,6 +247,7 @@
       chat: h("div", { class: "chat" }),
       count: h("span", { text: "Online" }),
       mirrorText: h("span"),
+      menu: h("ul", { class: "suggest", role: "listbox", hidden: true }),
       messages: h("div", { class: "messages", role: "log", "aria-live": "polite", tabindex: "0" }),
       users: h("ul"),
       online: h("div", { class: "muted", text: "Online" }),
@@ -272,11 +282,14 @@
     ui.toggle = toggle;
     // The field draws a copy of the text behind the input, which is where the yellow @bot mark lives.
     const field = h("div", { class: "field" }, h("div", { class: "mirror", "aria-hidden": "true" }, ui.mirrorText), ui.input);
-    const composer = h("form", { class: "composer" }, ui.attach, field, ui.send);
+    const composer = h("form", { class: "composer" }, ui.menu, ui.attach, field, ui.send);
     const main = h("section", { class: "main" }, ui.messages, ui.targetBar, ui.replyBar, ui.attachBar, composer, ui.drop);
 
     composer.addEventListener("submit", (event) => { event.preventDefault(); submitMessage(); });
-    ui.input.addEventListener("input", refreshComposer);
+    ui.input.addEventListener("input", () => { refreshComposer(); updateSuggestions(); });
+    ui.input.addEventListener("keydown", onInputKey);
+    ui.input.addEventListener("blur", closeSuggestions);
+    ui.input.addEventListener("click", updateSuggestions);
     for (const type of ["scroll", "keyup", "select", "focus"]) ui.input.addEventListener(type, followInputScroll);
     ui.attach.addEventListener("click", () => ui.files.click());
     ui.files.addEventListener("change", () => { addFiles(ui.files.files); ui.files.value = ""; });
@@ -337,14 +350,31 @@
     return botMention() !== null;
   }
 
-  function paintMirror() {
-    const match = botMention();
-    if (match) {
-      const [, lead, tag] = match;
-      ui.mirrorText.replaceChildren(lead, h("mark", { text: tag }), ui.input.value.slice(lead.length + tag.length));
-    } else {
-      ui.mirrorText.replaceChildren();
+  // What to mark in the text: the /command and the @name after it, or a leading @bot. [start, end, kind] triples.
+  function inputSpans(text) {
+    const command = COMMAND_RE.exec(text);
+    if (command) {
+      const end = command[0].length;
+      const spans = [[end - COMMAND.length, end, "command"]];
+      const target = COMMAND_TARGET_RE.exec(text.slice(end));
+      if (target) spans.push([end + target[1].length, end + target[1].length + target[2].length, "mention"]);
+      return spans;
     }
+    const bot = botMention();
+    return bot ? [[bot[1].length, bot[1].length + bot[2].length, "mention"]] : [];
+  }
+
+  function paintMirror() {
+    const text = ui.input.value;
+    const spans = inputSpans(text);
+    const nodes = [];
+    let at = 0;
+    for (const [start, end, kind] of spans) {
+      nodes.push(text.slice(at, start), h("mark", { class: kind, text: text.slice(start, end) }));
+      at = end;
+    }
+    if (spans.length) nodes.push(text.slice(at));
+    ui.mirrorText.replaceChildren(...nodes);
     followInputScroll();
   }
 
@@ -364,6 +394,7 @@
     if (!ui.users) return;
     state.users = users;
     ui.online.textContent = `Online · ${users.length}`;
+    if (state.menu) updateSuggestions();
     ui.count.textContent = `Online · ${users.length}`;
     ui.users.replaceChildren(
       ...users.map((user) => {
@@ -386,6 +417,100 @@
     if (state.dm && !users.some((u) => u.name === state.dm)) {
       addLocal("system", `${state.dm} ficou offline; voltando ao chat público`);
       setTarget(null);
+    }
+  }
+
+  // ---- the "/" and "@" menu --------------------------------------------------------------
+
+  function completionAt(text, cursor) {
+    const before = text.slice(0, cursor);
+    const command = COMMAND_TOKEN_RE.exec(before);
+    if (command) return { kind: "command", start: before.length - command[1].length, end: cursor, query: command[1].slice(1) };
+    const mention = MENTION_TOKEN_RE.exec(before);
+    if (mention) return { kind: "mention", start: before.length - mention[1].length, end: cursor, query: mention[1].slice(1) };
+    return null;
+  }
+
+  function menuOptions(completion) {
+    const query = completion.query.toLowerCase();
+    if (completion.kind === "command") {
+      return COMMANDS.filter((c) => c.name.slice(1).startsWith(query)).map((c) => ({ insert: c.name, label: c.name, hint: c.hint, role: "" }));
+    }
+    const starts = [];
+    const contains = [];
+    for (const user of state.users) {
+      const low = user.name.toLowerCase();
+      if (low.startsWith(query)) starts.push(user);
+      else if (low.includes(query)) contains.push(user);
+    }
+    const order = (a, b) => (a.role === "bot" ? 0 : 1) - (b.role === "bot" ? 0 : 1) || (a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0);
+    return [...starts.sort(order), ...contains.sort(order)].map((u) => ({
+      insert: u.name, label: `@${u.name}`, hint: u.name === state.info.name ? "você" : u.role === "bot" ? "bot" : "", role: u.role,
+    }));
+  }
+
+  function updateSuggestions() {
+    if (!ui.menu || ui.input.disabled) return;
+    const completion = completionAt(ui.input.value, ui.input.selectionStart ?? ui.input.value.length);
+    const options = completion ? menuOptions(completion) : [];
+    if (!options.length) { closeSuggestions(); return; }
+    const previous = state.menu ? state.menu.options[state.menu.index]?.insert : null;
+    const index = Math.max(0, options.findIndex((o) => o.insert === previous));
+    state.menu = { completion, options, index };
+    ui.menu.replaceChildren(...options.map((option, i) => {
+      const item = h("li", { role: "option", "aria-selected": String(i === index) },
+        h("span", { class: "label", text: option.label }), option.hint ? h("span", { class: "hint", text: option.hint }) : null);
+      // mousedown, not click: the input must not lose focus (and the keyboard) when a suggestion is tapped
+      item.addEventListener("mousedown", (event) => { event.preventDefault(); chooseSuggestion(i); });
+      return item;
+    }));
+    ui.menu.hidden = false;
+    markSuggestion();
+  }
+
+  function markSuggestion() {
+    const { index } = state.menu;
+    [...ui.menu.children].forEach((item, i) => {
+      item.classList.toggle("active", i === index);
+      item.setAttribute("aria-selected", String(i === index));
+      if (i === index) item.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  function closeSuggestions() {
+    state.menu = null;
+    if (ui.menu) ui.menu.hidden = true;
+  }
+
+  function chooseSuggestion(index) {
+    const { completion, options } = state.menu;
+    const rest = ui.input.value.slice(completion.end);
+    let inserted;
+    if (completion.kind === "command") inserted = `${options[index].insert} @`;
+    else inserted = `@${options[index].insert}${rest.startsWith(" ") ? "" : " "}`;
+    const cursor = completion.start + inserted.length + (completion.kind === "mention" && rest.startsWith(" ") ? 1 : 0);
+    ui.input.value = ui.input.value.slice(0, completion.start) + inserted + rest;
+    ui.input.setSelectionRange(cursor, cursor);
+    closeSuggestions();
+    refreshComposer();
+    updateSuggestions(); // after a command, the people
+    ui.input.focus();
+  }
+
+  function onInputKey(event) {
+    if (!state.menu || ui.menu.hidden) return;
+    const count = state.menu.options.length;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      state.menu.index = (state.menu.index + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
+      markSuggestion();
+    } else if (event.key === "Enter" || event.key === "Tab") {
+      event.preventDefault(); // picks the suggestion instead of sending the message
+      chooseSuggestion(state.menu.index);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation(); // closes the menu only (Escape also cancels a reply)
+      closeSuggestions();
     }
   }
 
@@ -429,8 +554,39 @@
 
   function appendMessage(m) {
     const stick = nearBottom() || m.kind === "own";
-    ui.messages.append(renderMessage(m));
+    const el = renderMessage(m);
+    if (m.placed) {
+      placeByTime(el, m.ts);
+      state.lastPlaced = el;
+    } else if (m.kind === "thinking" && state.lastPlaced && state.lastPlaced.isConnected) {
+      state.lastPlaced.after(el); // right under its question, which for a replayed conversation is not at the end
+    } else {
+      ui.messages.append(el);
+    }
     if (stick) ui.messages.scrollTop = ui.messages.scrollHeight;
+  }
+
+  // Messages stamped by the server go where their time says: what arrives live is the newest and goes last, what the
+  // server replays (the history someone sent us, or what we had before) lands among the older ones, as if we were there.
+  // Local lines (errors, "Reconectado") carry our own clock and never take part.
+  function placeByTime(el, ts) {
+    const kids = ui.messages.children;
+    let newest = null;
+    for (let i = kids.length - 1; i >= 0; i--) {
+      if (kids[i].dataset.placed) { newest = kids[i]; break; }
+    }
+    if (!newest || Number(newest.dataset.ts) <= ts) {
+      ui.messages.append(el);
+      return;
+    }
+    let oldest = newest;
+    for (let i = kids.length - 1; i >= 0; i--) {
+      const kid = kids[i];
+      if (!kid.dataset.placed) continue;
+      if (Number(kid.dataset.ts) <= ts) { kid.after(el); return; }
+      oldest = kid;
+    }
+    oldest.before(el);
   }
 
   function addLocal(kind, text) {
@@ -451,6 +607,10 @@
     const el = h("article", { class: `msg ${m.kind}${m.kind === "error" && m.question ? " has-quote" : ""}` });
     el._m = m;
     if (m.req_id && m.kind === "thinking") el.dataset.req = m.req_id;
+    if (m.placed) {
+      el.dataset.placed = "1";
+      el.dataset.ts = String(m.ts);
+    }
 
     let head = "";
     if (["other", "bot", "thinking"].includes(m.kind)) head = m.sender || "bot";
