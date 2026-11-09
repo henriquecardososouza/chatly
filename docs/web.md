@@ -15,9 +15,14 @@ navegador ──HTTP/WebSocket──> python -m web ──TCP (+TLS)──> serv
 ```bash
 python -m chatly --web            # servidor + bot + interface web
 python -m web                     # só a interface web, para um servidor que já esteja rodando
+chatly.exe --web                  # o mesmo, no programa compilado
 ```
 
-Abra `http://<IP desta máquina>:9000` em qualquer dispositivo da rede (o terminal mostra o endereço). Configuração em `[web]`
+Ou, com a janela do servidor aberta, o botão **Iniciar web** (vira **Parar web**): ele inicia a interface web em outro
+processo, sem janela de console, e mostra o endereço no painel de eventos. Se ela não subir (a porta ocupada, por exemplo), uma
+caixa de mensagem mostra o motivo. Ela é encerrada junto com o servidor.
+
+Abra `http://<IP desta máquina>:9000` em qualquer dispositivo da rede (o terminal, ou o painel de eventos, mostra o endereço). Configuração em `[web]`
 no `config.toml`, com sobrescrita por `--web-host`, `--web-port` e `--max-sessions`:
 
 | Opção          | Padrão    | Efeito                                                                                   |
@@ -44,6 +49,11 @@ mesmas, e os testes conferem a equivalência.
 no campo de digitação, avisando que a mensagem será uma pergunta ao bot. O selo some em conversa privada, já que uma
 mensagem privada nunca chama o bot. (O campo desenha, atrás do texto, uma cópia dele com a marca em destaque.)
 
+**`/enviar-historico @nome`:** o comando ganha um selo azul e o `@nome` um selo amarelo enquanto você digita (as regras são as de
+`common/commands.py`, as mesmas do cliente Qt; um teste confere que a página e o Python marcam exatamente o mesmo texto). Ao enviar,
+o servidor entrega à pessoa as mensagens públicas de antes da entrada dela e a mensagem não aparece no chat. O comando sempre vai
+como mensagem pública, mesmo com uma conversa privada aberta. Veja [`historico.md`](historico.md).
+
 **No celular** (telas até 720 px) o layout é próprio, não o do computador espremido: um cabeçalho compacto com
 `Chatly`, `@seunome` e o ponto de conexão (o texto do estado fica na dica do ponto), e um botão "Online · N" que abre a
 lista de pessoas como uma gaveta lateral sobre a tela, com fundo escurecido, botão de fechar e fechamento também por toque
@@ -56,9 +66,12 @@ do servidor), o seletor de arquivos é o do navegador, e o texto é selecionado 
 
 ## Sessões
 
-**Não há persistência de sessão, de propósito.** A sessão de chat vive exatamente enquanto a página tem seu WebSocket aberto:
+**A conexão não é retomada, de propósito.** A sessão de chat vive exatamente enquanto a página tem seu WebSocket aberto:
 recarregar, fechar a aba ou perder a rede encerra o cliente de chat, e o servidor anuncia "fulano saiu do chat", como ao fechar
-a janela do cliente Qt. Ao voltar, é um novo login (o nome fica lembrado no campo).
+a janela do cliente Qt. Ao voltar, é um novo login (o nome fica lembrado no campo). O que muda é que **o servidor reconhece o
+nome**: quem entra de novo com o mesmo nome, em uma página nova ou recarregada, recebe de volta as mensagens que tinha
+recebido (o chat público, as privadas e as conversas com o bot), cada mensagem no seu lugar, por hora, e um aviso "Bem-vindo(a)
+de volta… Conversa recuperada" ao fim. Veja [`historico.md`](historico.md).
 
 - **Uma sessão por aba:** cada aba tem um identificador em `sessionStorage`. Recarregar a aba substitui a sessão anterior dela
   na hora, e, se o servidor ainda não tiver liberado o nome, o novo cliente espera e tenta de novo por cerca de 2 s. Abas
